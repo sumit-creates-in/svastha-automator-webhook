@@ -46,6 +46,7 @@ Safe way to work:
 5. create_alert_email_workflow sets up a token-protected "webhook -> send email" workflow (switched off) for
    alert emails from another SVASTHA app; switch it on with set_workflow_active.
 6. list_changes / undo_change if a change was wrong.
+7. restore_workflow recreates a lost workflow (switched off) from get_workflow's shape, keeping its old address.
 Never put customer personal data in a reason. Changing a step that sends messages changes what customers get:
 only do it when the owner asked.`;
 
@@ -211,6 +212,82 @@ export function alertEmailNodes(connectionId: string, token: string, fromName: s
   return { nodes: [trigger, email], edges: [{ id: newId('edge'), source: trigger.id, target: email.id, sourceHandle: 'main', targetHandle: 'main' }] };
 }
 
+/**
+ * Rebuilds a workflow from the shape get_workflow prints (steps + "A -> B (handle)" links), for restoring
+ * workflows after the database was lost. Masked values come back as placeholders like "<secret>"; `replace`
+ * swaps each literal placeholder for its real value, and `connectionMap` maps old connection ids to new ones.
+ * Pure (no database), so it can be tested; returns the nodes, edges and any placeholders still left.
+ */
+export function buildRestoredWorkflow(input: {
+  steps: any[];
+  links: string[];
+  replace?: Record<string, string>;
+  connectionMap?: Record<string, string>;
+}) {
+  const steps = Array.isArray(input.steps) ? input.steps : [];
+  if (!steps.length) throw new ToolError('steps is empty.');
+  const replace = Object.entries(input.replace ?? {}).filter(([k]) => k.length >= 3);
+  const connMap = input.connectionMap ?? {};
+  const fill = (v: unknown): unknown => {
+    if (typeof v === 'string') {
+      let s = v;
+      for (const [k, val] of replace) s = s.split(k).join(String(val));
+      return s;
+    }
+    if (Array.isArray(v)) return v.map(fill);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, fill(x)]));
+    return v;
+  };
+
+  const nameToId: Record<string, string> = {};
+  const nodes = steps.map((s) => {
+    const name = String(s?.name ?? '').trim();
+    const type = String(s?.type ?? '').trim();
+    if (!name || !type) throw new ToolError('Every step needs a name and a type.');
+    if (nameToId[name]) throw new ToolError(`Two steps are called "${name}"; links could not tell them apart.`);
+    requireNodeDefinition(type); // throws for an unknown step type
+    const id = /^node_[A-Za-z0-9]+$/.test(String(s.id ?? '')) ? String(s.id) : newId('node');
+    nameToId[name] = id;
+    const params = fill({ ...defaultParamsFor(type), ...(s.params ?? {}) }) as Record<string, any>;
+    if (params.connection && connMap[params.connection]) params.connection = connMap[params.connection];
+    return {
+      id, type, name, position: { x: 0, y: 0 }, params,
+      disabled: Boolean(s.disabled), onError: s.onError === 'continue' ? 'continue' : 'stop',
+      retryOnFail: Boolean(s.retryOnFail), maxTries: Math.min(10, Math.max(1, Number(s.maxTries ?? 3))),
+    };
+  });
+
+  const edges = (Array.isArray(input.links) ? input.links : []).map((raw) => {
+    const m = /^(.+?) -> (.+?)(?: \(([A-Za-z0-9_-]+)\))?$/.exec(String(raw).trim());
+    if (!m) throw new ToolError(`Cannot read link "${raw}" (expected "Step A -> Step B" or "... (true)").`);
+    const [, from, to, handle] = m;
+    if (!nameToId[from]) throw new ToolError(`Link "${raw}": no step called "${from}".`);
+    if (!nameToId[to]) throw new ToolError(`Link "${raw}": no step called "${to}".`);
+    return { id: newId('edge'), source: nameToId[from], target: nameToId[to], sourceHandle: handle ?? 'main', targetHandle: 'main' };
+  });
+
+  // Simple left-to-right layout: column = distance from a trigger, row = order within that column.
+  const depth: Record<string, number> = {};
+  const roots = nodes.filter((n) => requireNodeDefinition(n.type).group === 'trigger').map((n) => n.id);
+  const queue = roots.length ? [...roots] : [nodes[0].id];
+  for (const r of queue) depth[r] = 0;
+  while (queue.length) {
+    const cur = queue.shift()!;
+    for (const e of edges) if (e.source === cur && depth[e.target] === undefined) { depth[e.target] = depth[cur] + 1; queue.push(e.target); }
+  }
+  const rows: Record<number, number> = {};
+  for (const n of nodes) {
+    const col = depth[n.id] ?? 0;
+    const row = (rows[col] = (rows[col] ?? -1) + 1);
+    n.position = { x: col * 320, y: row * 180 };
+  }
+
+  const left = [...new Set((JSON.stringify(nodes).match(/<(?:secret|script-id|hidden|key)>/g) ?? []))];
+  const mapped = new Set(Object.values(connMap));
+  const unmappedConnections = [...new Set(nodes.map((n) => n.params.connection).filter((c) => c && !mapped.has(c)))];
+  return { nodes, edges, placeholdersLeft: left, unmappedConnections };
+}
+
 // ------------------------------------------------------------------ tools --
 const TOOLS = [
   {
@@ -301,6 +378,24 @@ const TOOLS = [
         reason: { type: 'string' },
       },
       required: ['name', 'connection', 'token', 'from_name', 'reason'],
+    },
+  },
+  {
+    name: 'restore_workflow',
+    description: 'Recreate a lost workflow (switched OFF) from the shape get_workflow prints: steps + links ("A -> B", "If -> C (true)"). "replace" swaps literal placeholders left by masking (e.g. "<secret>", "<script-id>") for real values; "connection_map" maps old connection ids to saved connection names/ids; "webhook_id" keeps the old public address (/api/webhooks/<id>) so callers need no change. Reports placeholders or connections still missing. Saved with an undo record (undo deletes it).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        steps: { type: 'array', items: { type: 'object' } },
+        links: { type: 'array', items: { type: 'string' } },
+        settings: { type: 'object' },
+        webhook_id: { type: 'string', description: 'old webhook id to keep, 10-40 of A-Z a-z 0-9 _ -' },
+        replace: { type: 'object', description: '{"<secret>": "real value", ...}' },
+        connection_map: { type: 'object', description: '{"<old connection id>": "<new connection name or id>"}' },
+        reason: { type: 'string' },
+      },
+      required: ['name', 'steps', 'links', 'reason'],
     },
   },
   {
@@ -575,6 +670,53 @@ async function callTool(name: string, args: Record<string, any>) {
         header: 'x-alert-token',
         body: '{"to": "a@x.com, b@y.com", "subject": "...", "html": "<p>...</p>", "text": "..."}',
         next: 'Switch it on with set_workflow_active once the sending app has the address and the token.',
+      });
+    }
+
+    case 'restore_workflow': {
+      const reason = String(args.reason ?? '').trim();
+      if (reason.length < 5) throw new ToolError('Give a short reason (it is saved with the change).');
+      const name = String(args.name ?? '').trim();
+      if (!name) throw new ToolError('name is required.');
+      if (await Workflow.exists({ name })) throw new ToolError(`A workflow called "${name}" already exists.`);
+      let webhookId: string = nanoid(22);
+      if (args.webhook_id !== undefined && args.webhook_id !== null && args.webhook_id !== '') {
+        webhookId = String(args.webhook_id);
+        if (!/^[A-Za-z0-9_-]{10,40}$/.test(webhookId)) throw new ToolError('webhook_id must be 10-40 of A-Z a-z 0-9 _ -.');
+        if (await Workflow.exists({ webhookId })) throw new ToolError('That webhook_id is already used by another workflow.');
+      }
+      // Map old connection ids to saved connections (by id or by name).
+      const connectionMap: Record<string, string> = {};
+      for (const [oldId, ref] of Object.entries((args.connection_map ?? {}) as Record<string, string>)) {
+        const r = String(ref ?? '').trim();
+        const conn: any = (mongoose.isValidObjectId(r) ? await Connection.findById(r) : null) ?? await Connection.findOne({ name: r });
+        if (!conn) throw new ToolError(`connection_map: no saved connection "${r}".`);
+        connectionMap[oldId] = String(conn._id);
+      }
+      const built = buildRestoredWorkflow({ steps: args.steps, links: args.links, replace: args.replace, connectionMap });
+      const s = (args.settings ?? {}) as Record<string, any>;
+      const settings: Record<string, unknown> = {
+        timezone: typeof s.timezone === 'string' ? s.timezone : 'UTC',
+        saveSuccessfulRunData: s.saveSuccessfulRunData !== false,
+        saveFailedRunData: s.saveFailedRunData !== false,
+        timeoutMs: Number(s.timeoutMs ?? 300000),
+        captureSampleData: s.captureSampleData !== false,
+        errorEmailTo: typeof s.errorEmailTo === 'string' ? s.errorEmailTo : '',
+      };
+      if (s.errorEmailConnection && connectionMap[s.errorEmailConnection]) settings.errorEmailConnection = connectionMap[s.errorEmailConnection];
+      const problems = validateWorkflow(built.nodes as unknown as WorkflowNode[], built.edges as any);
+      const w = await Workflow.create({
+        name, description: `Restored by the Claude connector: ${reason}`.slice(0, 500),
+        active: false, nodes: built.nodes, edges: built.edges, webhookId, settings, tags: ['restored'],
+      });
+      const changeId = await recordChange({ kind: 'create_workflow', workflowId: String(w._id), workflowName: w.name, reason, before: null, afterUpdatedAt: (w as any).updatedAt, afterShape: workflowShape(await Workflow.findById(w._id)) });
+      return text({
+        ok: true, changeId, workflowId: String(w._id), workflow: w.name, active: false, steps: built.nodes.length, links: built.edges.length,
+        webhookUrl: `${env.appUrl}/api/webhooks/${w.webhookId}`,
+        placeholdersLeft: built.placeholdersLeft, unmappedConnections: built.unmappedConnections, problems,
+        next: built.placeholdersLeft.length || built.unmappedConnections.length || problems.some((p) => p.level === 'error')
+          ? 'Fix what is listed (update_step) before switching it on.'
+          : 'Ready: switch it on with set_workflow_active.',
       });
     }
 
