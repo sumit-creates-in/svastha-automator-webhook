@@ -7,7 +7,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { createApp } from './app';
-import { alertEmailNodes, isCrmStep, maskPersonal, maskSecrets } from './mcp';
+import { alertEmailNodes, buildRestoredWorkflow, isCrmStep, maskPersonal, maskSecrets } from './mcp';
 import { validateWorkflow } from './routes/workflow.routes';
 
 async function withApp<T>(run: (base: string) => Promise<T>): Promise<T> {
@@ -106,4 +106,42 @@ test('alert-email workflows need the token and take recipients and text from the
   assert.deepEqual(validateWorkflow(nodes as any, edges as any).filter((p) => p.level === 'error'), []);
   // and the token never shows in what the connector prints
   assert.equal((maskSecrets(trigger.params) as any).authToken, '<hidden>');
+});
+
+test('restore_workflow rebuilds steps, links, branches and fills placeholders', () => {
+  const built = buildRestoredWorkflow({
+    steps: [
+      { id: 'node_a1', name: 'Webhook', type: 'webhookTrigger', params: { httpMethod: 'POST' } },
+      { name: 'If / Else', type: 'if', params: {} },
+      { name: 'To CRM', type: 'httpRequest', onError: 'continue', retryOnFail: true, params: { method: 'POST', url: 'https://crm/v1/intake/webhook/<secret>' } },
+      { name: 'Mail', type: 'sendEmail', params: { connection: 'oldconn', to: 'a@b.c', subject: 'Hi', text: 'x' } },
+    ],
+    links: ['Webhook -> If / Else', 'If / Else -> To CRM (true)', 'If / Else -> Mail (false)'],
+    replace: { '<secret>': 'abc123' },
+    connectionMap: { oldconn: 'newconn' },
+  });
+  assert.equal(built.nodes.length, 4);
+  assert.equal(built.nodes[0].id, 'node_a1');
+  const crm = built.nodes.find((n) => n.name === 'To CRM')!;
+  assert.equal(crm.params.url, 'https://crm/v1/intake/webhook/abc123');
+  assert.equal(crm.onError, 'continue');
+  assert.equal(built.nodes.find((n) => n.name === 'Mail')!.params.connection, 'newconn');
+  assert.deepEqual(built.edges.map((e) => e.sourceHandle), ['main', 'true', 'false']);
+  assert.deepEqual(built.placeholdersLeft, []);
+  assert.deepEqual(built.unmappedConnections, []);
+  assert.deepEqual(validateWorkflow(built.nodes as any, built.edges as any).filter((p) => p.level === 'error'), []);
+});
+
+test('restore_workflow reports what is still missing and refuses bad links', () => {
+  const built = buildRestoredWorkflow({
+    steps: [
+      { name: 'Webhook', type: 'webhookTrigger', params: {} },
+      { name: 'Mail', type: 'sendEmail', params: { connection: 'oldconn', to: '<hidden>' } },
+    ],
+    links: ['Webhook -> Mail'],
+  });
+  assert.deepEqual(built.placeholdersLeft, ['<hidden>']);
+  assert.deepEqual(built.unmappedConnections, ['oldconn']);
+  assert.throws(() => buildRestoredWorkflow({ steps: [{ name: 'A', type: 'webhookTrigger' }], links: ['A -> Nope'] }), /no step called "Nope"/);
+  assert.throws(() => buildRestoredWorkflow({ steps: [{ name: 'A', type: 'webhookTrigger' }, { name: 'A', type: 'sendEmail' }], links: [] }), /Two steps/);
 });
